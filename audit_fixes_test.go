@@ -28,7 +28,7 @@ func TestCheckFileLen(t *testing.T) {
 		{math.MaxUint32 + 1, false},
 		{1 << 40, false},
 	} {
-		err := checkFileLen("BIG", tc.n)
+		err := NewBuilder("X").checkFileLen("BIG", tc.n)
 		if tc.ok && err != nil {
 			t.Errorf("checkFileLen(%d) = %v, want nil", tc.n, err)
 		}
@@ -51,6 +51,58 @@ func TestBuilderRefusesMoreDirsThanPathTableAddresses(t *testing.T) {
 	}
 	if err := b.WriteTo(&memImage{}); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("WriteTo with %d directories = %v, want ErrTooLarge", maxPathTableDirs+2, err)
+	}
+}
+
+// The real limits need 4 GiB to reach, so these tests lower them (Builder.lim)
+// and check that every field is refused instead of wrapped.
+func TestBuilderLowLimits(t *testing.T) {
+	data := func(n int) []byte { return make([]byte, n) }
+	mk := func(l limits, f func(b *Builder)) error {
+		b := NewBuilder("LIM")
+		b.lim = l
+		f(b)
+		return b.WriteTo(&memImage{})
+	}
+	big := limits{extent: 1 << 20, sectors: 1 << 20, dirs: 100}
+	cases := []struct {
+		name string
+		lim  limits
+		add  func(b *Builder)
+		want bool // ErrTooLarge expected, from AddFile or WriteTo
+	}{
+		{"within limits", big, func(b *Builder) { _ = b.AddFile("/D/F", data(10)) }, false},
+		{"file over extent at AddFile", limits{extent: 4096, sectors: 1 << 20, dirs: 100},
+			func(b *Builder) {
+				if err := b.AddFile("/F", data(4096)); err != nil {
+					t.Errorf("4096 bytes at the cap: %v", err)
+				}
+				if err := b.AddFile("/G", data(4097)); !errors.Is(err, ErrTooLarge) {
+					t.Errorf("4097 bytes: %v, want ErrTooLarge", err)
+				}
+			}, false},
+		{"file over extent at layout", big, func(b *Builder) {
+			_ = b.AddFile("/D/F", data(3000))
+			b.lim.extent = 2048
+		}, true},
+		{"path table over extent", limits{extent: 5, sectors: 1 << 20, dirs: 100}, func(b *Builder) {}, true},
+		{"directory over extent", limits{extent: 1000, sectors: 1 << 20, dirs: 100}, func(b *Builder) {}, true},
+		{"too many directories", limits{extent: 1 << 20, sectors: 1 << 20, dirs: 2},
+			func(b *Builder) { _ = b.AddDir("/A"); _ = b.AddDir("/B") }, true},
+		{"dirs exhaust the sectors", limits{extent: 1 << 20, sectors: 20, dirs: 100}, func(b *Builder) {}, true},
+		{"file exhausts the sectors", limits{extent: 1 << 20, sectors: 21, dirs: 100},
+			func(b *Builder) { _ = b.AddFile("/F", data(10)) }, true},
+		{"nested file exhausts the sectors", limits{extent: 1 << 20, sectors: 22, dirs: 100},
+			func(b *Builder) { _ = b.AddFile("/D/F", data(10)) }, true},
+	}
+	for _, tc := range cases {
+		err := mk(tc.lim, tc.add)
+		if got := errors.Is(err, ErrTooLarge); got != tc.want {
+			t.Errorf("%s: err = %v, ErrTooLarge = %v, want %v", tc.name, err, got, tc.want)
+		}
+		if !tc.want && err != nil {
+			t.Errorf("%s: unexpected error %v", tc.name, err)
+		}
 	}
 }
 

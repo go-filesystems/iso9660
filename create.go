@@ -53,6 +53,7 @@ type Builder struct {
 	root     *node
 	volumeID string
 	created  time.Time
+	lim      limits
 
 	pathTableMLBA uint32 // set in layout, after the Type-L table size is known
 }
@@ -70,13 +71,23 @@ const maxExtentLen uint64 = math.MaxUint32 - sectorSize + 1
 
 // checkFileLen refuses a file the Builder cannot record in one extent. A
 // file of 4 GiB or more used to wrap its 32-bit data length silently.
-func checkFileLen(name string, n uint64) error {
-	if n > maxExtentLen {
+func (b *Builder) checkFileLen(name string, n uint64) error {
+	if n > b.lim.extent {
 		return fmt.Errorf("%w: %q is %d bytes, the Builder writes one extent of at most %d bytes (no multi-extent output)",
-			ErrTooLarge, name, n, maxExtentLen)
+			ErrTooLarge, name, n, b.lim.extent)
 	}
 	return nil
 }
+
+// limits are the ECMA-119 field capacities the Builder enforces. They are a
+// field so a test can lower them: reaching the real ones needs 4 GiB.
+type limits struct {
+	extent  uint64 // bytes in one extent
+	sectors uint64 // sectors in the volume
+	dirs    int    // directories a path table addresses
+}
+
+var fieldLimits = limits{extent: maxExtentLen, sectors: math.MaxUint32, dirs: maxPathTableDirs}
 
 // maxPathTableDirs is the largest directory count the 16-bit parent directory
 // number of a path-table entry (ECMA-119 9.4.4) can address.
@@ -90,6 +101,7 @@ func NewBuilder(volumeID string) *Builder {
 		root:     &node{name: "/", isDir: true, children: map[string]*node{}},
 		volumeID: volumeID,
 		created:  time.Now(),
+		lim:      fieldLimits,
 	}
 }
 
@@ -114,7 +126,7 @@ func (b *Builder) AddFile(path string, data []byte) error {
 		return err
 	}
 	name := parts[len(parts)-1]
-	if err := checkFileLen(name, uint64(len(data))); err != nil {
+	if err := b.checkFileLen(name, uint64(len(data))); err != nil {
 		return err
 	}
 	if existing, ok := dir.children[name]; ok && existing.isDir {
@@ -216,9 +228,9 @@ func (b *Builder) layout() ([]*node, error) {
 
 	// Collect directories breadth-first; number them for the path table.
 	dirs := orderedDirs(b.root)
-	if len(dirs) > maxPathTableDirs {
+	if len(dirs) > b.lim.dirs {
 		return nil, fmt.Errorf("%w: %d directories, a path table addresses at most %d",
-			ErrTooLarge, len(dirs), maxPathTableDirs)
+			ErrTooLarge, len(dirs), b.lim.dirs)
 	}
 	for i, d := range dirs {
 		d.dirIndex = i + 1
@@ -227,7 +239,7 @@ func (b *Builder) layout() ([]*node, error) {
 	// Path-table size determines where the Type-M table and the first
 	// directory extent land.
 	ptBytes := uint64(b.pathTableSize(dirs))
-	if ptBytes > maxExtentLen {
+	if ptBytes > b.lim.extent {
 		return nil, fmt.Errorf("%w: path table of %d bytes", ErrTooLarge, ptBytes)
 	}
 	ptSectors := uint64(sectorsFor(uint32(ptBytes)))
@@ -238,8 +250,8 @@ func (b *Builder) layout() ([]*node, error) {
 	claim := func(n uint64) (uint32, error) {
 		first := next
 		next += (n + sectorSize - 1) / sectorSize
-		if next > math.MaxUint32 {
-			return 0, fmt.Errorf("%w: volume exceeds %d sectors", ErrTooLarge, uint64(math.MaxUint32))
+		if next > b.lim.sectors {
+			return 0, fmt.Errorf("%w: volume exceeds %d sectors", ErrTooLarge, b.lim.sectors)
 		}
 		return uint32(first), nil
 	}
@@ -247,7 +259,7 @@ func (b *Builder) layout() ([]*node, error) {
 	// Directory extents, in path-table order.
 	for _, d := range dirs {
 		n := b.directoryExtentSize(d)
-		if n > maxExtentLen {
+		if n > b.lim.extent {
 			return nil, fmt.Errorf("%w: directory %q needs %d bytes", ErrTooLarge, d.name, n)
 		}
 		d.extentLen = uint32(n)
@@ -269,7 +281,7 @@ func (b *Builder) layout() ([]*node, error) {
 				continue
 			}
 			n := uint64(len(c.data))
-			if err := checkFileLen(c.name, n); err != nil {
+			if err := b.checkFileLen(c.name, n); err != nil {
 				return err
 			}
 			c.extentLen = uint32(n)
