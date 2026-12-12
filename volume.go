@@ -64,6 +64,10 @@ func readVolume(rs io.ReaderAt) (*Volume, error) {
 			if v.BlockSize == 0 {
 				v.BlockSize = sectorSize
 			}
+			// ECMA-119 6.1.2: the logical block size is a power of two.
+			if v.BlockSize < 512 || v.BlockSize&(v.BlockSize-1) != 0 {
+				return nil, fmt.Errorf("%w: logical block size %d", ErrCorrupt, v.BlockSize)
+			}
 			rec, _, err := parseDirRecord(buf[156:])
 			if err != nil {
 				return nil, fmt.Errorf("iso9660: root dir record: %w", err)
