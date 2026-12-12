@@ -174,6 +174,19 @@ func TestSafeName(t *testing.T) {
 			t.Errorf("safeName(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
+	// A fallback that is itself a path component must not come back.
+	for _, fb := range []string{"", ".", ".."} {
+		if got := safeName("..", fb); got != "_" {
+			t.Errorf("safeName(.., %q) = %q, want _", fb, got)
+		}
+	}
+	for _, tc := range []struct{ in, want string }{
+		{"x", "x"},
+	} {
+		if got := safeName(tc.in, "FB"); got != tc.want {
+			t.Errorf("safeName(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
 }
 
 // L11: a block size that is not a power of two (or below 512) is corrupt.

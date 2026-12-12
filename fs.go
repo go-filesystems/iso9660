@@ -151,6 +151,9 @@ func safeName(name, fallback string) string {
 	if name == "" || name == "." || name == ".." {
 		name = fallback
 	}
+	if name == "" || name == "." || name == ".." {
+		return "_" // the fallback itself can be a path component
+	}
 	if strings.ContainsAny(name, "/\x00") {
 		name = strings.Map(func(r rune) rune {
 			if r == '/' || r == 0 {
