@@ -61,6 +61,12 @@ var (
 	// otherwise unusable.
 	ErrInvalidName = errors.New("iso9660: invalid name")
 
+	// ErrTooLarge is returned by the Builder when a file, directory, path
+	// table or the whole volume would not fit the 32-bit (or 16-bit) field
+	// that records its size or count. The Builder writes one extent per file
+	// (at most 4 GiB minus one sector) and does not emit multi-extent files.
+	ErrTooLarge = errors.New("iso9660: too large for the ECMA-119 field")
+
 	// ErrExists is returned by the Builder when an Add* path collides with an
 	// entry of the wrong type (a file where a directory is needed, or vice
 	// versa).

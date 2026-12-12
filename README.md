@@ -140,6 +140,13 @@ and permissions are outside what this format holds here).
   no in-place update model); `Builder` masters a fresh image instead.
 - `Builder` writes the base ECMA-119 layer (interchange level 1) only — Rock
   Ridge and Joliet extensions are decoded on read but not yet written.
+- `Builder` writes one extent per file, so a file larger than 4 GiB minus one
+  sector (and a tree of more than 65535 directories, or a volume of more than
+  2^32 sectors) is refused with `ErrTooLarge` instead of wrapping a 32-bit
+  field. Multi-extent files are read, not written.
+- Entry names come from the image: `/` and NUL are mapped to `_`, and an empty,
+  `.` or `..` name falls back to the base ISO 9660 name. A logical block size
+  that is not a power of two (or below 512) is refused as corrupt.
 - Rock Ridge (`SP`/`NM`/`PX`/`SL`) is decoded, including `CE` continuation
   areas; deep-directory relocation (`CL`/`PL`/`RE`) is not. One path lookup
   follows at most 40 symlinks IN TOTAL (a `go-volumes/safeio` `SymlinkBudget`),

@@ -29,6 +29,7 @@ type FS struct {
 	vol      *Volume
 	root     dirRecord // the directory tree actually traversed
 	joliet   bool      // root is the Joliet (UCS-2) tree
+	rr       bool      // the primary tree declares SUSP/Rock Ridge (SP entry)
 	suspSkip int       // SUSP LEN_SKP: bytes to skip at the start of each System Use Area
 	closer   io.Closer
 	dirs     dirCache // parsed directories, bounded (see dircache.go)
@@ -59,7 +60,7 @@ func (fs *FS) chooseTree() {
 	skip, hasRR := fs.primarySUSP()
 	switch {
 	case hasRR:
-		fs.root, fs.suspSkip, fs.joliet = fs.vol.pvdRoot, skip, false
+		fs.root, fs.suspSkip, fs.joliet, fs.rr = fs.vol.pvdRoot, skip, false, true
 	case fs.vol.hasJoliet:
 		fs.root, fs.joliet = fs.vol.jolietRoot, true
 	default:
@@ -85,7 +86,10 @@ func (fs *FS) primarySUSP() (skip int, hasRR bool) {
 // rrFor parses the Rock Ridge attributes of a record, following any SUSP CE
 // continuation areas so long names / symlink targets are not truncated.
 func (fs *FS) rrFor(rec dirRecord) rrInfo {
-	if len(rec.sysUse) <= fs.suspSkip {
+	// Without an SP entry in the root "." record the volume does not use
+	// SUSP; parsing system-use bytes anyway would follow CE pointers of an
+	// image that never declared them.
+	if !fs.rr || len(rec.sysUse) <= fs.suspSkip {
 		return rrInfo{}
 	}
 	return parseRockRidge(fs.collectSUSP(rec.sysUse[fs.suspSkip:]))
@@ -96,10 +100,19 @@ func (fs *FS) rrFor(rec dirRecord) rrInfo {
 func (fs *FS) collectSUSP(sua []byte) []byte {
 	out := append([]byte(nil), sua...)
 	cur := sua
+	type ceKey struct{ block, offset uint32 }
+	seen := map[ceKey]bool{}
 	for i := 0; i < 16; i++ {
 		block, offset, length, found := ceEntry(cur)
 		if !found || length == 0 || length > uint32(fs.vol.BlockSize) {
 			break
+		}
+		// A CE that points at itself (or back into the chain) would be
+		// re-read 16 times per record.
+		if k := (ceKey{block, offset}); seen[k] {
+			break
+		} else {
+			seen[k] = true
 		}
 		area := make([]byte, length)
 		off := int64(block)*int64(fs.vol.BlockSize) + int64(offset)
@@ -123,6 +136,30 @@ func (fs *FS) effectiveName(rec dirRecord) string {
 		return jolietName(rec.rawName)
 	}
 	return rec.Name
+}
+
+// entryName is the name callers see and look up: effectiveName made safe to
+// join to a host path.
+func (fs *FS) entryName(rec dirRecord) string {
+	return safeName(fs.effectiveName(rec), rec.Name)
+}
+
+// safeName makes an image-controlled entry name safe to join to a host path:
+// '/' and NUL become '_', and a name that is empty, "." or ".." is replaced by
+// the base ISO 9660 name fallback.
+func safeName(name, fallback string) string {
+	if name == "" || name == "." || name == ".." {
+		name = fallback
+	}
+	if strings.ContainsAny(name, "/\x00") {
+		name = strings.Map(func(r rune) rune {
+			if r == '/' || r == 0 {
+				return '_'
+			}
+			return r
+		}, name)
+	}
+	return name
 }
 
 // OpenFile opens path read-only and wires it into Open.
@@ -184,14 +221,14 @@ func (fs *FS) resolveFrom(start dirRecord, parts []string, followFinal bool, bud
 		}
 		child, found := dirRecord{}, false
 		for _, e := range entries {
-			if !e.isSpecial() && fs.effectiveName(e) == name {
+			if !e.isSpecial() && fs.entryName(e) == name {
 				child, found = e, true
 				break
 			}
 		}
 		if !found {
 			for _, e := range entries {
-				if !e.isSpecial() && strings.EqualFold(fs.effectiveName(e), name) {
+				if !e.isSpecial() && strings.EqualFold(fs.entryName(e), name) {
 					child, found = e, true
 					break
 				}
@@ -248,7 +285,7 @@ func (fs *FS) ListDir(path string) ([]filesystem.DirEntry, error) {
 		if e.isDir() {
 			ftype = 2 // directory
 		}
-		out = append(out, filesystem.NewDirEntry(uint64(e.ExtentLBA), fs.effectiveName(e), ftype))
+		out = append(out, filesystem.NewDirEntry(uint64(e.ExtentLBA), fs.entryName(e), ftype))
 	}
 	return out, nil
 }

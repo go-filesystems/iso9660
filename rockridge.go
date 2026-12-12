@@ -20,10 +20,10 @@ import "encoding/binary"
 //   - SL — symbolic-link target, assembled from components, possibly across
 //          multiple entries.
 //
-// CE (continuation into another extent), and the CL/PL/RE deep-directory
-// relocation entries, are not decoded; entries that overflow into a CE area are
-// silently truncated. genisoimage -R / mkisofs -R images with short names and
-// targets do not need them.
+//   - CE — continuation into another extent; collectSUSP follows up to 16 areas
+//          per record, each at most once, and only when the root declares SP.
+//
+// The CL/PL/RE deep-directory relocation entries are not decoded.
 
 // rrInfo holds the Rock Ridge attributes extracted from a record's SUA.
 type rrInfo struct {

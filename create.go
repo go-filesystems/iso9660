@@ -6,6 +6,7 @@ package iso9660
 import (
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -62,6 +63,25 @@ type Builder struct {
 // follow at offsets computed in layout.
 const pathTableLLBA uint32 = 18
 
+// maxExtentLen is the largest single extent the Builder writes: the biggest
+// whole number of sectors that fits the 32-bit data length of ECMA-119 9.1.4,
+// so that rounding up to sectors can never wrap a uint32.
+const maxExtentLen uint64 = math.MaxUint32 - sectorSize + 1
+
+// checkFileLen refuses a file the Builder cannot record in one extent. A
+// file of 4 GiB or more used to wrap its 32-bit data length silently.
+func checkFileLen(name string, n uint64) error {
+	if n > maxExtentLen {
+		return fmt.Errorf("%w: %q is %d bytes, the Builder writes one extent of at most %d bytes (no multi-extent output)",
+			ErrTooLarge, name, n, maxExtentLen)
+	}
+	return nil
+}
+
+// maxPathTableDirs is the largest directory count the 16-bit parent directory
+// number of a path-table entry (ECMA-119 9.4.4) can address.
+const maxPathTableDirs = math.MaxUint16
+
 // NewBuilder returns an empty Builder whose root directory is "/". volumeID
 // becomes the Primary Volume Descriptor volume identifier (uppercased and
 // truncated to the 32-byte ECMA-119 field; empty yields "CDROM").
@@ -94,6 +114,9 @@ func (b *Builder) AddFile(path string, data []byte) error {
 		return err
 	}
 	name := parts[len(parts)-1]
+	if err := checkFileLen(name, uint64(len(data))); err != nil {
+		return err
+	}
 	if existing, ok := dir.children[name]; ok && existing.isDir {
 		return fmt.Errorf("%w: %q is a directory", ErrExists, name)
 	}
@@ -124,7 +147,10 @@ func (b *Builder) mkdirAll(parts []string) (*node, error) {
 // through w. w is written sector by sector at absolute offsets, so a freshly
 // created (or truncated) file or an in-memory buffer is the expected target.
 func (b *Builder) WriteTo(w io.WriterAt) error {
-	dirs := b.layout()
+	dirs, err := b.layout()
+	if err != nil {
+		return err
+	}
 
 	// 1. System area: 16 zeroed logical sectors.
 	for s := int64(0); s < systemAreaSectors; s++ {
@@ -181,48 +207,87 @@ func (b *Builder) WriteTo(w io.WriterAt) error {
 // layout assigns identifiers, extent LBAs and sizes to every node and returns
 // the directories in path-table order (root first, then by parent index then
 // identifier). It must run before any descriptor or extent is serialised.
-func (b *Builder) layout() []*node {
+//
+// Every size is accounted in uint64 and refused with ErrTooLarge when it would
+// not fit the 32-bit (or 16-bit) field that records it, so nothing wraps.
+func (b *Builder) layout() ([]*node, error) {
 	// Assign on-disk identifiers and wire up parent pointers.
 	assignIdentifiers(b.root, nil)
 
 	// Collect directories breadth-first; number them for the path table.
 	dirs := orderedDirs(b.root)
+	if len(dirs) > maxPathTableDirs {
+		return nil, fmt.Errorf("%w: %d directories, a path table addresses at most %d",
+			ErrTooLarge, len(dirs), maxPathTableDirs)
+	}
 	for i, d := range dirs {
 		d.dirIndex = i + 1
 	}
 
 	// Path-table size determines where the Type-M table and the first
 	// directory extent land.
-	ptBytes := b.pathTableSize(dirs)
-	ptSectors := sectorsFor(uint32(ptBytes))
-	b.pathTableMLBA = pathTableLLBA + ptSectors
-	next := b.pathTableMLBA + ptSectors
+	ptBytes := uint64(b.pathTableSize(dirs))
+	if ptBytes > maxExtentLen {
+		return nil, fmt.Errorf("%w: path table of %d bytes", ErrTooLarge, ptBytes)
+	}
+	ptSectors := uint64(sectorsFor(uint32(ptBytes)))
+	b.pathTableMLBA = pathTableLLBA + uint32(ptSectors)
+	next := uint64(pathTableLLBA) + 2*ptSectors
+
+	// claim reserves the sectors of an extent of n bytes and returns the first.
+	claim := func(n uint64) (uint32, error) {
+		first := next
+		next += (n + sectorSize - 1) / sectorSize
+		if next > math.MaxUint32 {
+			return 0, fmt.Errorf("%w: volume exceeds %d sectors", ErrTooLarge, uint64(math.MaxUint32))
+		}
+		return uint32(first), nil
+	}
 
 	// Directory extents, in path-table order.
 	for _, d := range dirs {
-		d.extentLen = b.directoryExtentSize(d)
-		d.extentLBA = next
-		next += sectorsFor(d.extentLen)
+		n := b.directoryExtentSize(d)
+		if n > maxExtentLen {
+			return nil, fmt.Errorf("%w: directory %q needs %d bytes", ErrTooLarge, d.name, n)
+		}
+		d.extentLen = uint32(n)
+		lba, err := claim(n)
+		if err != nil {
+			return nil, err
+		}
+		d.extentLBA = lba
 	}
 
 	// File data extents, in the same traversal order WriteTo uses.
-	var place func(d *node)
-	place = func(d *node) {
+	var place func(d *node) error
+	place = func(d *node) error {
 		for _, c := range sortedChildren(d) {
 			if c.isDir {
-				place(c)
+				if err := place(c); err != nil {
+					return err
+				}
 				continue
 			}
-			c.extentLen = uint32(len(c.data))
+			n := uint64(len(c.data))
+			if err := checkFileLen(c.name, n); err != nil {
+				return err
+			}
+			c.extentLen = uint32(n)
 			// Empty files get a single (notional) extent at the current
 			// position but occupy no sectors.
-			c.extentLBA = next
-			next += sectorsFor(c.extentLen)
+			lba, err := claim(n)
+			if err != nil {
+				return err
+			}
+			c.extentLBA = lba
 		}
+		return nil
 	}
-	place(b.root)
+	if err := place(b.root); err != nil {
+		return nil, err
+	}
 
-	return dirs
+	return dirs, nil
 }
 
 // assignIdentifiers sets parent pointers and the on-disk identifier of every
@@ -285,7 +350,7 @@ func sortedChildren(d *node) []*node {
 // directoryExtentSize returns the byte length of a directory's record area,
 // rounding each record across sector boundaries the way directoryExtent emits
 // them (a record never spans a logical sector, ECMA-119 6.8.1.1).
-func (b *Builder) directoryExtentSize(d *node) uint32 {
+func (b *Builder) directoryExtentSize(d *node) uint64 {
 	pos := 0
 	add := func(idLen int) {
 		rl := dirRecordLen(idLen)
@@ -299,7 +364,7 @@ func (b *Builder) directoryExtentSize(d *node) uint32 {
 	for _, c := range sortedChildren(d) {
 		add(len(c.id))
 	}
-	return uint32((pos + sectorSize - 1) / sectorSize * sectorSize)
+	return uint64((pos + sectorSize - 1) / sectorSize * sectorSize)
 }
 
 // directoryExtent serialises a directory's records: "." then ".." then each
