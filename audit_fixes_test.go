@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -94,6 +95,12 @@ func TestBuilderLowLimits(t *testing.T) {
 			func(b *Builder) { _ = b.AddFile("/F", data(10)) }, true},
 		{"nested file exhausts the sectors", limits{extent: 1 << 20, sectors: 22, dirs: 100},
 			func(b *Builder) { _ = b.AddFile("/D/F", data(10)) }, true},
+	}
+	// The path-table guard is the first to fire; the directory one would
+	// refuse the same image later, so tell them apart by message.
+	if err := mk(limits{extent: 5, sectors: 1 << 20, dirs: 100}, func(*Builder) {}); err == nil ||
+		!strings.Contains(err.Error(), "path table") {
+		t.Errorf("path table over extent: err = %v, want a path table refusal", err)
 	}
 	for _, tc := range cases {
 		err := mk(tc.lim, tc.add)
